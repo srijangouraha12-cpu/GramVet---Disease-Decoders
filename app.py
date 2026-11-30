@@ -5942,6 +5942,7 @@ def api_sync():
 @app.get("/api/health")
 def api_health():
     """Diagnostic health endpoint to verify MongoDB connectivity and hydrated SQLite row counts on Render."""
+    from urllib.parse import urlparse
     mdb = _get_mongo_db() if MONGO_URI else None
     counts = {}
     c = conn()
@@ -5950,6 +5951,23 @@ def api_health():
             counts[tbl] = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
     finally:
         c.close()
+    uri_info = {}
+    if MONGO_URI:
+        try:
+            p = urlparse(MONGO_URI)
+            pw = p.password or ""
+            uri_info = {
+                "env_source": "MONGO_URI" if os.getenv("MONGO_URI") else "MONGODB_URI",
+                "both_env_set": bool(os.getenv("MONGO_URI") and os.getenv("MONGODB_URI")),
+                "username": p.username,
+                "host": p.hostname,
+                "path_db": (p.path or "").lstrip("/") or None,
+                "password_len": len(pw),
+                "password_has_angle_brackets": ("<" in pw or ">" in pw),
+                "uri_has_quotes": ('"' in MONGO_URI or "'" in MONGO_URI),
+            }
+        except Exception:
+            uri_info = {"parse_error": True}
     return jsonify(
         ok=True,
         mongo_configured=bool(MONGO_URI),
@@ -5957,6 +5975,7 @@ def api_health():
         mongo_hydrated=_MONGO_HYDRATED,
         mongo_db_name=MONGO_DB_NAME,
         last_mongo_error=_LAST_MONGO_ERROR,
+        uri_info=uri_info,
         counts=counts,
     )
 
