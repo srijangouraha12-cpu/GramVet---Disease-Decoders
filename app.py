@@ -36,7 +36,8 @@ _init_lock = threading.Lock()
 _INITIALIZED_DB = None
 _IN_INIT = False
 _MONGO_HYDRATED = False
-_LAST_HYDRATE_RETRY_TS = 0.0
+_HYDRATE_DONE_EVENT = threading.Event()
+_LAST_MONGO_ERROR = None
 
 print("MongoDB Atlas configured" if MONGO_URI else "MongoDB Atlas URI not configured", flush=True)
 
@@ -517,8 +518,9 @@ _MONGO_WORKER_STARTED = False
 
 def _get_mongo_db():
     """Return connected MongoDB database object, or None if unavailable/disabled."""
-    global mongo_client, mongo_db
+    global mongo_client, mongo_db, _LAST_MONGO_ERROR
     if not MONGO_URI or MongoClient is None:
+        _LAST_MONGO_ERROR = "MONGO_URI not configured" if not MONGO_URI else "pymongo not installed"
         return None
     with _mongo_lock:
         if mongo_db is not None:
@@ -526,14 +528,15 @@ def _get_mongo_db():
         try:
             client = MongoClient(
                 MONGO_URI,
-                serverSelectionTimeoutMS=10000,
-                connectTimeoutMS=10000,
+                serverSelectionTimeoutMS=6000,
+                connectTimeoutMS=6000,
                 socketTimeoutMS=15000,
                 retryWrites=True,
             )
             client.admin.command("ping")
             mongo_client = client
             mongo_db = client[MONGO_DB_NAME]
+            _LAST_MONGO_ERROR = None
             return mongo_db
         except Exception as first_err:
             if certifi is not None:
@@ -541,19 +544,21 @@ def _get_mongo_db():
                     client = MongoClient(
                         MONGO_URI,
                         tlsCAFile=certifi.where(),
-                        serverSelectionTimeoutMS=10000,
-                        connectTimeoutMS=10000,
+                        serverSelectionTimeoutMS=6000,
+                        connectTimeoutMS=6000,
                         socketTimeoutMS=15000,
                         retryWrites=True,
                     )
                     client.admin.command("ping")
                     mongo_client = client
                     mongo_db = client[MONGO_DB_NAME]
+                    _LAST_MONGO_ERROR = None
                     return mongo_db
-                except Exception:
-                    pass
+                except Exception as second_err:
+                    first_err = second_err
             mongo_client = None
             mongo_db = None
+            _LAST_MONGO_ERROR = str(first_err)
             print(f"[GramVet] MongoDB connection deferred: {first_err}", flush=True)
             return None
 
@@ -698,8 +703,12 @@ def _flush_sqlite_tables_to_mongo(tables=None):
 def _mongo_worker_loop():
     global _LAST_MONGO_PULL_TS, _MONGO_HYDRATED
     while True:
-        _MONGO_WAKE.wait(timeout=15.0)
-        _MONGO_WAKE.clear()
+        # On startup before initial hydration, pull immediately instead of sleeping 15s
+        if _MONGO_HYDRATED:
+            _MONGO_WAKE.wait(timeout=15.0)
+            _MONGO_WAKE.clear()
+        else:
+            _MONGO_WAKE.clear()
         if not MONGO_URI:
             while not _MONGO_QUEUE.empty():
                 try:
@@ -757,23 +766,32 @@ def _mongo_worker_loop():
         for evt in events_to_set:
             evt.set()
 
-        # Periodically pull any external changes from MongoDB (shared web/mobile backend)
-        if MONGO_URI and (time.time() - _LAST_MONGO_PULL_TS) >= 15.0 and not _IN_INIT:
+        # Pull external changes from MongoDB (immediately on cold start, then every 15s)
+        due_for_pull = (not _MONGO_HYDRATED) or ((time.time() - _LAST_MONGO_PULL_TS) >= 15.0)
+        if MONGO_URI and due_for_pull and not _IN_INIT:
             _LAST_MONGO_PULL_TS = time.time()
             try:
                 mdb_pull = _get_mongo_db()
                 if mdb_pull is not None:
                     pc = conn()
                     pulled = hydrate_sqlite_from_mongo(pc, incremental=_MONGO_HYDRATED)
-                    _MONGO_HYDRATED = True
-                    if pulled > 0:
+                    if pulled > 0 or not _MONGO_HYDRATED:
                         merge_duplicate_open_cases(pc)
                         backfill_farmer_vet_assignment(pc)
+                        ensure_govt_stock(pc)
+                        for _v in pc.execute("SELECT id FROM users WHERE role='vet'").fetchall():
+                            ensure_vet_stock(pc, _v["id"])
                     pc.commit()
                     pc.close()
+                    _MONGO_HYDRATED = True
+                    _HYDRATE_DONE_EVENT.set()
                     _flush_sqlite_tables_to_mongo(SYNC_TABLES)
-            except Exception:
-                pass
+                else:
+                    # Wait briefly before retrying if Atlas is temporarily unreachable
+                    _MONGO_WAKE.wait(timeout=10.0)
+            except Exception as e:
+                print(f"[GramVet] Background MongoDB pull warning: {e}", flush=True)
+                _MONGO_WAKE.wait(timeout=10.0)
 
 
 def _ensure_mongo_worker():
@@ -1106,8 +1124,8 @@ def hydrate_sqlite_from_mongo(c, incremental=False):
             except sqlite3.IntegrityError:
                 pass
 
-        # 6. health_reports
-        for doc in mdb["health_reports"].find({}):
+        # 6. health_reports (exclude heavy base64 audio_data during bulk sync; /media restores audio on demand)
+        for doc in mdb["health_reports"].find({}, {"audio_data": 0}):
             doc_id = doc.get("_id")
             serialized = json.dumps({k: v for k, v in doc.items()}, sort_keys=True, default=str)
             hkey = ("health_reports", str(doc_id))
@@ -1884,32 +1902,22 @@ def init():
     );
     CREATE INDEX IF NOT EXISTS idx_vaccine_txn_vet ON vaccine_stock_transactions(vet_id,vaccine,id);
     """)
-    # Hydrate all collections from MongoDB BEFORE seeding missing stock rows
-    # so existing users, animals, cases, reports, and stock survive Render restarts.
-    global _INITIALIZED_DB, _MONGO_HYDRATED
-    if MONGO_URI and _get_mongo_db() is not None:
-        hydrate_sqlite_from_mongo(c, incremental=False)
-        merge_duplicate_open_cases(c)
-        backfill_farmer_vet_assignment(c)
-        _MONGO_HYDRATED = True
-
     ensure_govt_stock(c)
     for _v in c.execute("SELECT id FROM users WHERE role='vet'").fetchall():
         ensure_vet_stock(c, _v["id"])
 
     c.commit()
     c.close()
+    global _INITIALIZED_DB
     _INITIALIZED_DB = DB
     if MONGO_URI:
-        if _MONGO_HYDRATED:
-            trigger_mongo_sync(wait_timeout=0.0)
-        else:
-            _ensure_mongo_worker()
+        _ensure_mongo_worker()
+        _MONGO_WAKE.set()
 
 
 @app.before_request
 def _ensure_db_initialized():
-    global _IN_INIT, _MONGO_HYDRATED, _LAST_HYDRATE_RETRY_TS
+    global _IN_INIT
     if _INITIALIZED_DB != DB:
         with _init_lock:
             if _INITIALIZED_DB != DB:
@@ -1918,27 +1926,17 @@ def _ensure_db_initialized():
                     init()
                 finally:
                     _IN_INIT = False
-    elif MONGO_URI and not _MONGO_HYDRATED and (time.time() - _LAST_HYDRATE_RETRY_TS) >= 10.0:
-        with _init_lock:
-            if not _MONGO_HYDRATED and (time.time() - _LAST_HYDRATE_RETRY_TS) >= 10.0:
-                _LAST_HYDRATE_RETRY_TS = time.time()
-                if _get_mongo_db() is not None:
-                    _IN_INIT = True
-                    try:
-                        rc = conn()
-                        hydrate_sqlite_from_mongo(rc, incremental=False)
-                        merge_duplicate_open_cases(rc)
-                        backfill_farmer_vet_assignment(rc)
-                        ensure_govt_stock(rc)
-                        for _v in rc.execute("SELECT id FROM users WHERE role='vet'").fetchall():
-                            ensure_vet_stock(rc, _v["id"])
-                        rc.commit()
-                        rc.close()
-                        _MONGO_HYDRATED = True
-                    except Exception as e:
-                        print(f"[GramVet] Deferred MongoDB hydration retry warning: {e}", flush=True)
-                    finally:
-                        _IN_INIT = False
+    # For authenticated data API calls right after a cold start, wait briefly (max 6s) for initial
+    # background MongoDB hydration so the first dashboard view shows real synced records without 502.
+    if (
+        MONGO_URI
+        and not _MONGO_HYDRATED
+        and request.path.startswith("/api/")
+        and request.path not in ("/api/health", "/api/sync", "/api/login", "/api/signup", "/api/me")
+    ):
+        _ensure_mongo_worker()
+        _MONGO_WAKE.set()
+        _HYDRATE_DONE_EVENT.wait(timeout=6.0)
 
 
 @app.after_request
@@ -3671,9 +3669,45 @@ def login():
 
         u = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
         if not u and MONGO_URI:
-            hydrate_sqlite_from_mongo(c, incremental=False)
-            c.commit()
-            u = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
+            mdb_login = _get_mongo_db()
+            if mdb_login is not None:
+                p10 = phone[-10:]
+                doc = mdb_login["users"].find_one({"phone": {"$in": [phone, p10, "91" + p10, "0" + p10]}})
+                if doc:
+                    uid_m = _as_int_or_none(doc.get("id") if doc.get("id") is not None else doc.get("_id"))
+                    role_m = doc.get("role") if doc.get("role") in ("farmer", "vet", "government") else "farmer"
+                    lat_m, lon_m = _coerce_latlon(doc.get("latitude"), doc.get("longitude"))
+                    id_taken = uid_m is not None and c.execute("SELECT 1 FROM users WHERE id=?", (uid_m,)).fetchone()
+                    if uid_m is not None and not id_taken:
+                        c.execute("""
+                            INSERT INTO users(id,name,phone,password_hash,pw_migrated,role,pincode,village,ward,address,
+                                              vet_auth_id,govt_auth_id,created_at,latitude,longitude,district,state,assigned_vet_id)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, (
+                            uid_m, str(doc.get("name") or "User").strip(), phone,
+                            str(doc.get("password_hash") or ""), int(doc.get("pw_migrated") or 0), role_m,
+                            doc.get("pincode"), doc.get("village"), doc.get("ward"), doc.get("address"),
+                            doc.get("vet_auth_id"), doc.get("govt_auth_id"), str(doc.get("created_at") or now()),
+                            lat_m, lon_m, doc.get("district"), doc.get("state"),
+                            _as_int_or_none(doc.get("assigned_vet_id"))
+                        ))
+                    else:
+                        c.execute("""
+                            INSERT INTO users(name,phone,password_hash,pw_migrated,role,pincode,village,ward,address,
+                                              vet_auth_id,govt_auth_id,created_at,latitude,longitude,district,state,assigned_vet_id)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """, (
+                            str(doc.get("name") or "User").strip(), phone,
+                            str(doc.get("password_hash") or ""), int(doc.get("pw_migrated") or 0), role_m,
+                            doc.get("pincode"), doc.get("village"), doc.get("ward"), doc.get("address"),
+                            doc.get("vet_auth_id"), doc.get("govt_auth_id"), str(doc.get("created_at") or now()),
+                            lat_m, lon_m, doc.get("district"), doc.get("state"),
+                            _as_int_or_none(doc.get("assigned_vet_id"))
+                        ))
+                    c.commit()
+                    _ensure_mongo_worker()
+                    _MONGO_WAKE.set()
+                    u = c.execute("SELECT * FROM users WHERE phone=?", (phone,)).fetchone()
         if not u:
             return jsonify(error="Incorrect phone number or password."),401
 
@@ -5874,6 +5908,7 @@ def api_sync():
         # Always pull from MongoDB first so a freshly booted Render instance hydrates before pushing
         pulled = hydrate_sqlite_from_mongo(c, incremental=_MONGO_HYDRATED)
         _MONGO_HYDRATED = True
+        _HYDRATE_DONE_EVENT.set()
         if pulled > 0:
             merge_duplicate_open_cases(c)
             backfill_farmer_vet_assignment(c)
@@ -5921,6 +5956,7 @@ def api_health():
         mongo_connected=mdb is not None,
         mongo_hydrated=_MONGO_HYDRATED,
         mongo_db_name=MONGO_DB_NAME,
+        last_mongo_error=_LAST_MONGO_ERROR,
         counts=counts,
     )
 
